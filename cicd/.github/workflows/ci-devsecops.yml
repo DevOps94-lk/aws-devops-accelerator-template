@@ -1,0 +1,227 @@
+name: CI / DevSecOps
+
+on:
+  push:
+    branches: [main, release/*]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  id-token: write          # OIDC to AWS
+  packages: write          # push to GHCR
+  security-events: write   # upload SARIF
+
+env:
+  NODE_VERSION: "20"
+  AWS_REGION: eu-west-1
+  GHCR_IMAGE: ghcr.io/${{ github.repository }}
+  ECR_REPOSITORY: accelerator/api
+
+jobs:
+  # 1 — Lint Code
+  lint-code:
+    name: "1. Lint Code"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install deps
+        working-directory: app
+        run: npm ci
+      - name: Run ESLint
+        working-directory: app
+        run: npx eslint src --max-warnings 0
+      - name: Terraform fmt check
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+      - run: terraform fmt -check -recursive infra
+
+  # 2 — Dockerfile Lint (runs in parallel with 1)
+  dockerfile-lint:
+    name: "2. Dockerfile Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: app/Dockerfile
+          failure-threshold: warning
+
+  # 3 — Dependency Audit (SCA) — runs after 1 + 2
+  dep-audit:
+    name: "3. Dependency Audit (SCA)"
+    runs-on: ubuntu-latest
+    needs: [lint-code, dockerfile-lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: npm audit (high+)
+        working-directory: app
+        run: npm audit --audit-level=high
+      - name: OSV scan
+        uses: google/osv-scanner-action/osv-scanner-action@v1.9.0
+        with:
+          scan-args: |-
+            --recursive
+            --skip-git
+            ./app
+
+  # 4 — IaC Security Scan — runs in parallel with 3
+  iac-scan:
+    name: "4. IaC Security Scan"
+    runs-on: ubuntu-latest
+    needs: [lint-code, dockerfile-lint]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          framework: terraform
+          quiet: true
+          soft_fail: false
+          output_format: sarif
+          output_file_path: checkov.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+  # 5 — Build & Push Image — after 3 + 4 pass
+  build-push:
+    name: "5. Build & Push Image"
+    runs-on: ubuntu-latest
+    needs: [dep-audit, iac-scan]
+    outputs:
+      image_tag: ${{ steps.meta.outputs.tag }}
+      image_digest: ${{ steps.build.outputs.digest }}
+      ecr_image: ${{ steps.meta.outputs.ecr_image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Derive tag
+        id: meta
+        run: |
+          short_sha=${GITHUB_SHA::7}
+          tag="${GITHUB_REF_NAME//\//-}-${short_sha}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "ecr_image=${{ env.ECR_REPOSITORY }}:${tag}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          file: app/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: true
+          sbom: true
+          tags: |
+            ${{ env.GHCR_IMAGE }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # 6 — Image Scan (Trivy) — after 5
+  image-scan:
+    name: "6. Image Scan (Trivy)"
+    runs-on: ubuntu-latest
+    needs: build-push
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: ${{ env.GHCR_IMAGE }}:${{ needs.build-push.outputs.image_tag }}
+          format: sarif
+          output: trivy.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+  # 7 — Update K8s Manifest (push only; informational for non-ECS consumers)
+  update-k8s-manifest:
+    name: "7. Update K8s Manifest"
+    runs-on: ubuntu-latest
+    needs: image-scan
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_WRITE_TOKEN }}
+      - name: Bump image tag with yq
+        uses: mikefarah/yq@v4.44.2
+        with:
+          cmd: >-
+            yq -i '.spec.template.spec.containers[0].image =
+              "${{ env.GHCR_IMAGE }}:${{ needs.build-push.outputs.image_tag }}"'
+            k8s/deployment.yaml
+      - name: Commit + push
+        run: |
+          git config user.name "ci-bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+          git add k8s/deployment.yaml
+          git diff --cached --quiet || git commit -m "ci: bump image to ${{ needs.build-push.outputs.image_tag }}"
+          git push
+
+  # 8 — AI Security Scanner — PR only, independent of the others
+  ai-security-scan:
+    name: "8. AI Security Scanner"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trigger sim.ai scan
+        env:
+          SIM_AI_TOKEN: ${{ secrets.SIM_AI_TOKEN }}
+        run: |
+          curl -fsSL -X POST https://api.sim.ai/v1/scans \
+            -H "Authorization: Bearer ${SIM_AI_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "repo":"${{ github.repository }}",
+              "pr":"${{ github.event.pull_request.number }}",
+              "sha":"${{ github.sha }}"
+            }'

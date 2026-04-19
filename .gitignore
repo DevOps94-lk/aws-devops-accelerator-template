@@ -1,0 +1,43 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Env / secrets
+*.tfvars
+!example.tfvars
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+dist/
+build/
+coverage/
+
+# Docker
+**/.docker/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Grafana runtime
+monitoring/grafana/data/
+monitoring/prometheus/data/
+monitoring/loki/data/

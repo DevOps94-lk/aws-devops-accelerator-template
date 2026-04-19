@@ -1,0 +1,37 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    env: ${ENV:-dev}
+    cluster: accelerator
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # ECS service discovery via AWS exporter or sd_file populated from the
+  # ECS API. For a small fleet the simpler path is a private LB that
+  # fronts /metrics on each task.
+  - job_name: api
+    metrics_path: /metrics
+    scheme: http
+    file_sd_configs:
+      - files: [/etc/prometheus/sd/api.json]
+
+  # Exporters
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cloudwatch
+    static_configs:
+      - targets: ["yace:5000"]   # yet-another-cloudwatch-exporter

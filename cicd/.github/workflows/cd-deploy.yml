@@ -1,0 +1,150 @@
+name: CD / Blue-Green Deploy
+
+on:
+  workflow_run:
+    workflows: ["CI / DevSecOps"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        type: choice
+        default: dev
+        options: [dev, staging, prod]
+      image_tag:
+        description: Image tag to deploy (must already be in ECR)
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: eu-west-1
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  terraform:
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    name: Terraform ${{ inputs.environment || 'dev' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'dev' }}
+    outputs:
+      cluster: ${{ steps.tfout.outputs.cluster }}
+      service: ${{ steps.tfout.outputs.service }}
+      cd_app: ${{ steps.tfout.outputs.cd_app }}
+      cd_dg: ${{ steps.tfout.outputs.cd_dg }}
+      exec_role: ${{ steps.tfout.outputs.exec_role }}
+      task_role: ${{ steps.tfout.outputs.task_role }}
+      ecr_repo: ${{ steps.tfout.outputs.ecr_repo }}
+      log_group: ${{ steps.tfout.outputs.log_group }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_TF_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.5
+
+      - name: Init
+        working-directory: infra/envs/${{ inputs.environment || 'dev' }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ inputs.environment || 'dev' }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+
+      - name: Plan
+        working-directory: infra/envs/${{ inputs.environment || 'dev' }}
+        run: terraform plan -var-file=example.tfvars -out=tfplan
+
+      - name: Apply
+        working-directory: infra/envs/${{ inputs.environment || 'dev' }}
+        run: terraform apply -auto-approve tfplan
+
+      - name: Read outputs
+        id: tfout
+        working-directory: infra/envs/${{ inputs.environment || 'dev' }}
+        run: |
+          echo "cluster=$(terraform output -raw ecs_cluster_name)" >> "$GITHUB_OUTPUT"
+          echo "service=$(terraform output -raw ecs_service_name)" >> "$GITHUB_OUTPUT"
+          echo "cd_app=$(terraform output -raw codedeploy_application)" >> "$GITHUB_OUTPUT"
+          echo "cd_dg=$(terraform output -raw codedeploy_deployment_group)" >> "$GITHUB_OUTPUT"
+          echo "exec_role=$(terraform output -raw task_execution_role_arn)" >> "$GITHUB_OUTPUT"
+          echo "task_role=$(terraform output -raw task_role_arn)" >> "$GITHUB_OUTPUT"
+          echo "ecr_repo=$(terraform output -raw ecr_repository_url)" >> "$GITHUB_OUTPUT"
+          echo "log_group=$(terraform output -raw log_group_name)" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: CodeDeploy Blue-Green
+    needs: terraform
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment || 'dev' }}
+      url: https://app-${{ inputs.environment || 'dev' }}.example.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image tag
+        id: img
+        run: |
+          tag="${{ inputs.image_tag }}"
+          if [ -z "$tag" ]; then
+            tag="main-${GITHUB_SHA::7}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Render task definition
+        id: td
+        env:
+          IMAGE: ${{ needs.terraform.outputs.ecr_repo }}:${{ steps.img.outputs.tag }}
+          EXEC_ROLE: ${{ needs.terraform.outputs.exec_role }}
+          TASK_ROLE: ${{ needs.terraform.outputs.task_role }}
+          LOG_GROUP: ${{ needs.terraform.outputs.log_group }}
+          ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+          REGION: ${{ env.AWS_REGION }}
+        run: |
+          envsubst < deploy/taskdef.tmpl.json > taskdef.json
+          cat taskdef.json
+
+      - name: Register task definition
+        id: register
+        run: |
+          arn=$(aws ecs register-task-definition \
+            --cli-input-json file://taskdef.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+
+      - name: Render appspec
+        env:
+          TASK_DEF_ARN: ${{ steps.register.outputs.arn }}
+        run: envsubst < deploy/appspec.yaml > appspec.yaml
+
+      - name: Create CodeDeploy deployment
+        id: cd
+        run: |
+          revision=$(jq -nc \
+            --arg content "$(cat appspec.yaml)" \
+            '{revisionType:"AppSpecContent", appSpecContent:{content:$content}}')
+          dep_id=$(aws deploy create-deployment \
+            --application-name "${{ needs.terraform.outputs.cd_app }}" \
+            --deployment-group-name "${{ needs.terraform.outputs.cd_dg }}" \
+            --revision "$revision" \
+            --description "gh-actions ${GITHUB_RUN_ID}" \
+            --query 'deploymentId' --output text)
+          echo "id=$dep_id" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for deployment
+        run: |
+          aws deploy wait deployment-successful --deployment-id "${{ steps.cd.outputs.id }}"

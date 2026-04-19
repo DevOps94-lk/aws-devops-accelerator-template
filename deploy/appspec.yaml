@@ -1,0 +1,18 @@
+version: 0.0
+Resources:
+  - TargetService:
+      Type: AWS::ECS::Service
+      Properties:
+        TaskDefinition: "${TASK_DEF_ARN}"
+        LoadBalancerInfo:
+          ContainerName: "api"
+          ContainerPort: 3000
+        PlatformVersion: "LATEST"
+# Hooks run Lambda functions at each lifecycle stage.
+# Wire them up in CodeDeploy if/when you add smoke tests or DB migrations.
+# Hooks:
+#   - BeforeInstall:       "<lambda-arn>"
+#   - AfterInstall:        "<lambda-arn>"
+#   - AfterAllowTestTraffic: "<lambda-arn>"  # smoke test against green TG
+#   - BeforeAllowTraffic:  "<lambda-arn>"
+#   - AfterAllowTraffic:   "<lambda-arn>"
